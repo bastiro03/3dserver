@@ -1,7 +1,10 @@
+"""App configuration for shopdeckdb."""
+
 from django.apps import AppConfig
 
-print("Commonware initializing")
 
 class ShopdeckdbConfig(AppConfig):
-    default_auto_field = 'django.db.models.BigAutoField'
-    name = 'shopdeckdb'
+    """Django AppConfig for the shared eShop database models."""
+
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "shopdeckdb"

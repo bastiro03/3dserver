@@ -57,10 +57,10 @@
             max-width: 600px;
             margin: 0 auto;
             padding: 20px;
-            background-color: #343a40; 
-            color: #fff; 
+            background-color: #343a40;
+            color: #fff;
             border-radius: 10px;
-            box-shadow: 0 0 20px rgba(255, 255, 255, 0.1); 
+            box-shadow: 0 0 20px rgba(255, 255, 255, 0.1);
         }
 
         .card img {
@@ -80,16 +80,16 @@
         }
 
         .btn-danger {
-            background-color: #dc3545; 
+            background-color: #dc3545;
             color: #fff;
         }
 
         .btn-danger:hover {
-            background-color: #bb2d3b; 
+            background-color: #bb2d3b;
         }
 
         .btn-warning {
-            background-color: #ffc107; 
+            background-color: #ffc107;
             color: #000;
         }
 
@@ -124,18 +124,16 @@
                 <a class="btn btn-warning" href="/wishlist/add?id={{ app.id }}"><li class="fa-solid fa-add"></li> Add to wishlist</a>
                 {% endif %}
                 <h2>Price: {{ app.price }} Credit</h2>
-                <h4><i>{% if app.is_not_available %}Not available{% else %}Available now{% endif %}</i></h4>
+                <h4><i>{% if app.is_not_downloadable %}Not available{% else %}Available now{% endif %}</i></h4>
             </div>
         </div>
         <br>
         <br>
         <h2>Description</h2>
-        {% autoescape off %}
-        <p>{{ app.desc }}</p>
-        {% endautoescape %}
+        <p>{{ app.desc|default:""|linebreaksbr }}</p>
         <h3>Details</h3>
         <p>Publisher: {{ app.publisher.publisher_name }}</p>
-        <p>Genre: {{ app.genre.name }}</p>
+        <p>Genre: {{ genres }}</p>
         <p>Platform: {{ app.platform.name }}</p>
         <p>Release date: {{ app.date }}</p>
         <p>Title ID: {{ app.tid }}</p>

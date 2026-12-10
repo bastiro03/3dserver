@@ -1,16 +1,13 @@
 #!/usr/bin/env python
-'''
-API & Metadata server
-Made by Let's Shop & Ghost Land Team! 2024
-'''
+"""Django management entrypoint for the API, metadata, and WebUI server."""
+
 import os
 import sys
 
-print("Shopdeck Server - API & Web Portal\n\nBy Let's Shop Team 2024 and Ghost Land Team 2024\n\n\n")
-print("----------------------------------")
-def main():
+
+def main() -> None:
     """Run administrative tasks."""
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shopdeck.settings')
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "shopdeck.settings")
     try:
         from django.core.management import execute_from_command_line
     except ImportError as exc:
@@ -21,5 +18,6 @@ def main():
         ) from exc
     execute_from_command_line(sys.argv)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

@@ -13,15 +13,16 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
-from django.contrib import admin
-from django.urls import path, include
 
-handler404 = 'webui.views.err404'
-handler500 = 'webui.views.err500'
+from django.contrib import admin
+from django.urls import include, path
+
+handler404 = "webui.views.err404"
+handler500 = "webui.views.err500"
 
 urlpatterns = [
-    path('admin/', admin.site.urls),
-    path('', include('webui.urls')),
-    path('ninja/ws/', include('api.urls')),
-    path('samurai/ws/<str:region>/', include('metadata.urls')),
+    path("admin/", admin.site.urls),
+    path("", include("webui.urls")),
+    path("ninja/ws/", include("api.urls")),
+    path("samurai/ws/<str:region>/", include("metadata.urls")),
 ]

@@ -1,51 +1,99 @@
-from flask import Blueprint, request, render_template, make_response
-import xmltodict, time, os
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shopdeck.settings')
-from django.core.wsgi import get_wsgi_application
-application = get_wsgi_application()
-from shopdeckdb.models import *
-from django.core.exceptions import ObjectDoesNotExist
+"""CAS (Cataloging Service) SOAP endpoint blueprint."""
 
-print("CAS Starting Up")
+from __future__ import annotations
+
+from typing import Any
+
+from flask import Blueprint, Response, request
+
+from soap_utils import (
+    CTR_EC_USER_AGENT,
+    ensure_django_setup,
+    parse_soap_body,
+    xml_response,
+)
+
+ensure_django_setup()
+
+from django.core.exceptions import ObjectDoesNotExist  # noqa: E402
+
+from shopdeckdb.models import Title, item  # noqa: E402
 
 cas = Blueprint("cas", "cas")
-@cas.route("/cas/services/CatalogingSOAP", methods=['POST'])
-def soap():
-    if request.get_data() == b"IwI":
-        return "TwT"
+
+
+def _handle_list_titles_ex(payload: dict[str, Any]) -> Response | str:
+    title_id = payload.get("cas:TitleId")
+    device_id = payload.get("cas:DeviceId")
+    message_id = payload.get("cas:MessageId")
+    if title_id is None or device_id is None or message_id is None:
+        return "Error"
     try:
-        parsed = xmltodict.parse(request.get_data())
-    except:
+        title = Title.objects.get(tid=str(title_id))
+    except ObjectDoesNotExist:
         return "Error"
-    #print(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:AttributeFilters'][2])
-    if request.headers.get('User-Agent') != "CTR EC 040600 Mar 14 2012 13:32:39":
+    return xml_response(
+        "cas/listTitlesEx.xml",
+        id=device_id,
+        message=message_id,
+        t=title,
+    )
+
+
+def _handle_list_items(payload: dict[str, Any]) -> Response | str:
+    title_id = payload.get("cas:TitleId")
+    device_id = payload.get("cas:DeviceId")
+    message_id = payload.get("cas:MessageId")
+    if title_id is None or device_id is None or message_id is None:
         return "Error"
-    if "cas:ListTitlesEx" in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            title = Title.objects.get(tid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListTitlesEx']['cas:TitleId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("cas/listTitlesEx.xml", id=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListTitlesEx']['cas:DeviceId'], message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListTitlesEx']['cas:MessageId'],time=int(round(time.time()*1000)), t=title))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if "cas:ListItems" in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            title = Title.objects.get(tid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:TitleId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        try:
-            if parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:AttributeFilters'][3]["cas:Name"] == "sys.ItemCode":
-                itemcode = parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:AttributeFilters'][3]["cas:Value"]
-            else:
+    try:
+        title = Title.objects.get(tid=str(title_id))
+    except ObjectDoesNotExist:
+        return "Error"
+
+    itemcode: str | None = None
+    attr_filters = payload.get("cas:AttributeFilters")
+    if isinstance(attr_filters, list) and len(attr_filters) > 3:
+        fourth_filter = attr_filters[3]
+        if isinstance(fourth_filter, dict) and fourth_filter.get("cas:Name") == "sys.ItemCode":
+            raw_code = fourth_filter.get("cas:Value")
+            if raw_code is None:
                 return "Error"
-            selitem = True
-        except IndexError:
-            selitem = False
-        if selitem:
-            items = item.objects.filter(title=title, itemcode=itemcode)
+            itemcode = str(raw_code)
         else:
-            items = item.objects.filter(title=title)
-        length = items.count()
-        r = make_response(render_template("cas/listItems.xml", id=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:DeviceId'], message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['cas:ListItems']['cas:MessageId'],time=int(round(time.time()*1000)), items=items, length=length))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
+            return "Error"
+
+    items_qs = item.objects.select_related("title").filter(title=title)
+    if itemcode is not None:
+        items_qs = items_qs.filter(itemcode=itemcode)
+
+    items_list = list(items_qs)
+    return xml_response(
+        "cas/listItems.xml",
+        id=device_id,
+        message=message_id,
+        items=items_list,
+        length=len(items_list),
+    )
+
+
+@cas.route("/cas/services/CatalogingSOAP", methods=["POST"])
+def soap() -> Response | str:
+    """Dispatch CAS SOAP XML operations for Nintendo 3DS clients."""
+    raw_data = request.get_data()
+    if raw_data == b"IwI":
+        return "TwT"
+
+    body = parse_soap_body(raw_data)
+    if body is None:
+        return "Error"
+
+    if request.headers.get("User-Agent") != CTR_EC_USER_AGENT:
+        return "Error"
+
+    if isinstance(body.get("cas:ListTitlesEx"), dict):
+        return _handle_list_titles_ex(body["cas:ListTitlesEx"])
+    if isinstance(body.get("cas:ListItems"), dict):
+        return _handle_list_items(body["cas:ListItems"])
+
+    return "Error"

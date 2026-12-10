@@ -1,3 +1,1 @@
-from django.test import TestCase
-
-# Create your tests here.
+"""WebUI tests live in tests/test_webui_and_middleware.py."""

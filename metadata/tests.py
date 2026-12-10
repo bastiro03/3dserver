@@ -1,3 +1,1 @@
-from django.test import TestCase
-
-# Create your tests here.
+"""Metadata tests live in tests/test_metadata.py."""

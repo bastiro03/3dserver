@@ -1,3 +1,1 @@
-from django.db import models
-
-# Create your models here.
+"""Models for the api app (shared models live in shopdeckdb)."""

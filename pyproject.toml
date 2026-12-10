@@ -1,0 +1,105 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "3dserver"
+version = "0.2.0"
+description = "Nintendo 3DS eShop revival server (SOAP/CDN + Ninja/Samurai API + WebUI)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "Django>=5.2,<5.3",
+    "Flask>=3.1,<4",
+    "Werkzeug>=3.1,<4",
+    "django-admin-interface>=0.30.0",
+    "django-colorfield>=0.14.0",
+    "django-extensions>=4.1",
+    "pyOpenSSL>=24.0.0",
+    "pyctr>=0.7.0",
+    "xmltodict>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "django-stubs>=5.1.0",
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "pytest-django>=4.9.0",
+    "ruff>=0.9.0",
+    "types-xmltodict>=0.14.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [
+    "**/migrations/**",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "S",
+    "BLE",
+    "RUF",
+]
+ignore = [
+    "S101",  # assert allowed in tests (also overridden per-file)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+"shopdeck/settings.py" = ["S105"]
+"ias.py" = ["S105"]
+"api/views.py" = ["S105"]
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["mypy_django_plugin.main"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+exclude = [
+    "^shopdeckdb/migrations/",
+    "^api/migrations/",
+    "^metadata/migrations/",
+    "^webui/migrations/",
+]
+
+[tool.django-stubs]
+django_settings_module = "shopdeck.settings"
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "shopdeck.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "tests/*",
+    "*/migrations/*",
+    "*/tests.py",
+    "*/admin.py",
+    "*/apps.py",
+    "shopdeck/asgi.py",
+    "shopdeck/wsgi.py",
+    "manage.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

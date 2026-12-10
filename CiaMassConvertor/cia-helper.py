@@ -1,74 +1,97 @@
-#!/usr/bin/python3
-# By GhostLand Team (First version by Let's Shop Team)
-# Tool to parse cias easily
-# Heavily inspired by one of the examples
-# Created with help from ZeroSkill
-# Improved by GhostLand Team
+#!/usr/bin/env python3
+"""CLI utility to inspect a Nintendo 3DS CIA archive and extract CDN content files."""
 
-import os
+from __future__ import annotations
+
 import shutil
-import time
-from pyctr.type.cia import CIAReader, CIASection, InvalidCIAError
-from pyctr.crypto.engine import BootromNotFoundError
 import sys
+from pathlib import Path
 
-if len(sys.argv) == 1:
-    exit('Usage: ./cia-helper.py [cia file]')
+from pyctr.crypto.engine import BootromNotFoundError
+from pyctr.type.cia import CIAReader, CIASection, InvalidCIAError
 
-try:
-    with open(sys.argv[1], 'rb') as cia_file:
-        with CIAReader(cia_file) as cia:
-            print("Welcome to CIA Helper! This tool is designed to help you add a content to 3dServer.")
-            print("If the title needs to be downloaded with a redeemable card, please make the id like: 50000000000000")
-            print('Title ID:', cia.tmd.title_id.upper())
-            print('Title Version:', cia.tmd.title_version.__index__())
-            app = cia.contents[CIASection.Application]
-            app_title = app.exefs.icon.get_app_title('English')
-            print('Application Title:', app_title.short_desc)
-            print('Application Description:', app_title.long_desc)
-            print('Application Publisher:', app_title.publisher)
-            print('Product code:', app.product_code)
-            print('Size:', cia.total_size)
-            chunks = [chunk for chunk in cia.tmd.chunk_records if chunk.cindex in cia.contents]
-            filename = chunks[0].id.upper()
-            with open(filename + ".app", 'wb') as file:
-                file.write(cia.open_raw_section(CIASection.Application).read())
+_OPTIONAL_SECTIONS: tuple[tuple[CIASection, str], ...] = (
+    (CIASection.Manual, "a manual"),
+    (CIASection.DownloadPlayChild, "a download play app"),
+)
 
-            try:
-                filename = chunks[1].id.upper()
-                with open(filename + ".app", "wb") as file:
-                    file.write(cia.open_raw_section(CIASection.Manual).read())
-                print("Note: a manual has been found and extracted to " + filename + ".app.")
-            except IndexError:
-                pass
 
-            try:
-                filename = chunks[2].id.upper()
-                with open(filename + ".app", "wb") as file:
-                    file.write(cia.open_raw_section(CIASection.DownloadPlayChild).read())
-                print("Note: a download play app has been found and extracted to " + filename + ".app.")
-            except IndexError:
-                pass
+def _write_section(cia: CIAReader, section: CIASection, dest: Path) -> None:
+    """Stream a raw CIA section directly to disk."""
+    with cia.open_raw_section(section) as src, dest.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
 
-            with open("tmd.bin", 'wb') as file:
-                file.write(cia.open_raw_section(CIASection.TitleMetadata).read())
 
-            # Create a folder for the extracted files
-            cia_folder = os.path.join("cdn", cia.tmd.title_id.upper())
-            os.makedirs(cia_folder, exist_ok=True)
+def extract_cia(cia_path: Path, output_dir: Path = Path("cdn")) -> Path:
+    """Extract TMD and content .app files from a CIA archive into output_dir/<TITLE_ID>."""
+    with cia_path.open("rb") as cia_file, CIAReader(cia_file) as cia:
+        title_id = cia.tmd.title_id.upper()
+        print("Welcome to CIA Helper! This tool is designed to help you add a content to 3dServer.")
+        print(
+            "If the title needs to be downloaded with a redeemable card, "
+            "please make the id like: 50000000000000"
+        )
+        print("Title ID:", title_id)
+        print("Title Version:", int(cia.tmd.title_version))
 
-            # Move the extracted files to the created folder
-            os.rename("tmd.bin", os.path.join(cia_folder, "tmd.bin"))
-            for chunk in chunks:
-                os.rename(chunk.id.upper() + ".app", os.path.join(cia_folder, chunk.id.upper() + ".app"))
+        app = cia.contents[CIASection.Application]
+        app_title = app.exefs.icon.get_app_title("English")
+        print("Application Title:", app_title.short_desc)
+        print("Application Description:", app_title.long_desc)
+        print("Application Publisher:", app_title.publisher)
+        print("Product code:", app.product_code)
+        print("Size:", cia.total_size)
 
-            print('Have a great day!')
+        chunks_by_index = {
+            chunk.cindex: chunk for chunk in cia.tmd.chunk_records if chunk.cindex in cia.contents
+        }
+        cia_folder = output_dir / title_id
+        cia_folder.mkdir(parents=True, exist_ok=True)
 
-except BootromNotFoundError:
-    print("Necessary files were not found. Please create a '3ds' directory in your home folder and put boot9.bin in it.")
-except FileNotFoundError:
-    print("Your file does not exist.")
-except InvalidCIAError:
-    print("Your file is not a CIA.")
-except Exception as e:
-    print("Something went wrong:", e)
+        app_chunk = chunks_by_index.get(CIASection.Application)
+        if app_chunk is None:
+            raise InvalidCIAError("CIA is missing an Application chunk record.")
+        _write_section(cia, CIASection.Application, cia_folder / f"{app_chunk.id.upper()}.app")
+
+        for section, label in _OPTIONAL_SECTIONS:
+            chunk = chunks_by_index.get(section)
+            if chunk is not None:
+                filename = f"{chunk.id.upper()}.app"
+                _write_section(cia, section, cia_folder / filename)
+                print(f"Note: {label} has been found and extracted to {filename}.")
+
+        _write_section(cia, CIASection.TitleMetadata, cia_folder / "tmd.bin")
+        print("Have a great day!")
+        return cia_folder
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for extracting a CIA file into the local cdn/ directory."""
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        print("Usage: ./cia-helper.py [cia file]", file=sys.stderr)
+        return 1
+
+    try:
+        extract_cia(Path(args[0]))
+    except BootromNotFoundError:
+        print(
+            "Necessary files were not found. Please create a '3ds' directory in your "
+            "home folder and put boot9.bin in it.",
+            file=sys.stderr,
+        )
+        return 1
+    except FileNotFoundError:
+        print("Your file does not exist.", file=sys.stderr)
+        return 1
+    except InvalidCIAError:
+        print("Your file is not a CIA.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"I/O error while processing CIA: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

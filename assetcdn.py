@@ -1,20 +1,34 @@
-from flask import Blueprint, send_from_directory
-import os
+"""Local static asset CDN endpoints for the Flask SOAP/CDN server."""
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shopdeck.settings')
-from django.core.wsgi import get_wsgi_application
+from __future__ import annotations
 
-application = get_wsgi_application()
-from shopdeckdb.models import *
-from django.core.exceptions import ObjectDoesNotExist
+from pathlib import Path, PurePosixPath
 
-assetcdn_directory = 'assetcdn'
+from flask import Blueprint, Response, send_file
 
-print("Local CDN Starting Up")
+ASSET_CDN_ROOT = (Path(__file__).resolve().parent / "assetcdn").resolve()
 
 cdn = Blueprint("web", __name__)
 
-@cdn.route('/assets/<path:filename>')
-def serve_file(filename):
-    file_path = os.path.join(assetcdn_directory, filename)
-    return send_from_directory(assetcdn_directory, filename) if os.path.isfile(file_path) else ("File not found", 404)
+
+def _resolve_asset_file(filename: str) -> Path | None:
+    """Resolve an asset file strictly within ASSET_CDN_ROOT, blocking path traversal."""
+    if not filename or "\x00" in filename or "\\" in filename:
+        return None
+    rel = PurePosixPath(filename)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    asset_root = ASSET_CDN_ROOT.resolve()
+    candidate = (asset_root / Path(*rel.parts)).resolve()
+    if not candidate.is_relative_to(asset_root) or not candidate.is_file():
+        return None
+    return candidate
+
+
+@cdn.route("/assets/<path:filename>", methods=["GET"])
+def serve_file(filename: str) -> Response | tuple[str, int]:
+    """Serve an asset file from the local assetcdn directory."""
+    asset_path = _resolve_asset_file(filename)
+    if asset_path is None:
+        return ("File not found", 404)
+    return send_file(asset_path)

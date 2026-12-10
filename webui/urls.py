@@ -1,20 +1,22 @@
+"""URL routing for the Shopdeck WebUI."""
+
 from django.urls import path
 
 from . import views
 
 urlpatterns = [
-    path('', views.index, name='index'),
-    path('login', views.connect, name='login'),
-    path('signup', views.register, name='register'),
-    path('logout', views.disconnect, name="logout"),
-    path('title/<int:tid>', views.title, name="title"),
-    path('wishlist/add', views.add_wishlist, name="wishlist_add"),
-    path('wishlist/remove', views.remove_wishlist, name="remove_wislist"),
-    path('wishlist', views.wishlist, name="wishlist"),
-    path('ecommerce/current', views.current_balance, name="current"),
-    path('ecommerce/add', views.add_balance, name="add_balance"),
-    path('downloaded', views.downloaded, name="downloaded"),
-    path('titles/', views.all_titles, name='all_titles'),
-    path('search', views.search, name="search"),
-    path('random_title/', views.random_title, name='random_title'),
+    path("", views.index, name="index"),
+    path("login", views.connect, name="login"),
+    path("signup", views.register, name="register"),
+    path("logout", views.disconnect, name="logout"),
+    path("title/<int:tid>", views.title, name="title"),
+    path("wishlist/add", views.add_wishlist, name="wishlist_add"),
+    path("wishlist/remove", views.remove_wishlist, name="remove_wislist"),
+    path("wishlist", views.wishlist, name="wishlist"),
+    path("ecommerce/current", views.current_balance, name="current"),
+    path("ecommerce/add", views.add_balance, name="add_balance"),
+    path("downloaded", views.downloaded, name="downloaded"),
+    path("titles/", views.all_titles, name="all_titles"),
+    path("search", views.search, name="search"),
+    path("random_title/", views.random_title, name="random_title"),
 ]

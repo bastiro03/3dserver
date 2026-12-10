@@ -1,173 +1,346 @@
-from flask import Blueprint, request, render_template, make_response
-import xmltodict, os, random, string, time, base64
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shopdeck.settings')
-from django.core.wsgi import get_wsgi_application
-application = get_wsgi_application()
-from shopdeckdb.models import *
-from django.core.exceptions import ObjectDoesNotExist
-from shopdeck import settings
+"""ECS (E-Commerce Service) SOAP endpoint blueprint for Nintendo 3DS clients."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import logging
 from io import BytesIO
-from time import sleep
+from pathlib import Path
+from typing import Any
 
-print("ECS Starting Up")
+from flask import Blueprint, Response, request
 
-#generate totally-genuine-devicetoken
-def id_generator(size=21, chars=string.ascii_uppercase + string.ascii_lowercase + string.digits):
-    return ''.join(random.choice(chars) for _ in range(size))
+from soap_utils import (
+    CTR_EC_USER_AGENT,
+    CTR_NUP_USER_AGENT,
+    ensure_django_setup,
+    generate_token,
+    parse_soap_body,
+    xml_response,
+)
+
+ensure_django_setup()
+
+from django.conf import settings  # noqa: E402
+from django.core.exceptions import ObjectDoesNotExist  # noqa: E402
+
+from shopdeckdb.models import (  # noqa: E402
+    Client3DS,
+    customTitleID,
+    item,
+    ownedTicket,
+    ownedTitle,
+)
+
+logger = logging.getLogger("shopdeck.ecs")
+
+BASE_DIR = Path(__file__).resolve().parent
+BASETIK_PATH = BASE_DIR / "basetik.bin"
+BASETIK_LICENCE_PATH = BASE_DIR / "basetik_licence.bin"
+
+ALLOWED_USER_AGENTS = frozenset({CTR_EC_USER_AGENT, CTR_NUP_USER_AGENT})
+
+# Backwards-compatible alias for secure token generation.
+id_generator = generate_token
 
 ecs = Blueprint("ecs", "ecs")
-@ecs.route("/ecs/services/ECommerceSOAP", methods=['POST'])
-def soap():
-    if request.get_data() == b"OwO":
-        return "UwU"
+
+
+def _build_ticket(
+    template_bytes: bytes,
+    title_id: str,
+    ticket_id: str,
+    console_id: str,
+    account_id: int,
+) -> bytes:
+    """Patch a base 3DS eTicket binary with title, ticket, console, and account IDs."""
+    with BytesIO(template_bytes) as tk:
+        tk.seek(0x1DC)
+        tk.write(int(title_id, 16).to_bytes(8, "big"))
+        tk.seek(0x1D0)
+        tk.write(int(ticket_id, 16).to_bytes(8, "big"))
+        tk.seek(0x1D8)
+        tk.write(int(console_id, 16).to_bytes(4, "big"))
+        aid = f"{account_id:08d}"
+        tk.seek(0x21C)
+        tk.write(int(aid, 16).to_bytes(4, "big"))
+        return tk.getvalue()
+
+
+def _extract_device_cert_console_id(device_cert_b64: Any) -> str | None:
+    """Extract and validate the 8-char hex console ID from a base64 DeviceCert."""
+    if not isinstance(device_cert_b64, str):
+        return None
     try:
-        parsed = xmltodict.parse(request.get_data())
-    except:
+        decoded = base64.b64decode(device_cert_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(decoded) < 0xCE:
+        return None
+    try:
+        console_id = decoded[0xC6:0xCE].decode("utf-8")
+        int(console_id, 16)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return console_id
+
+
+def _handle_get_account_status(payload: dict[str, Any]) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    if device_id is None or message_id is None:
         return "Error"
-    if request.headers.get('User-Agent') != "CTR EC 040600 Mar 14 2012 13:32:39" and request.headers.get('User-Agent') != "CTR NUP 040600 Mar 14 2012 13:32:39":
+
+    logger.debug("Fetching account status for device %s", device_id)
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+        if "ecs:AccountId" in payload and str(ds.id) != str(payload["ecs:AccountId"]):
+            return xml_response(
+                "ecs/getAccountStatusError.xml",
+                id=ds.consoleid,
+                message=message_id,
+                accountid=ds.id,
+                country=ds.country,
+                region=ds.region,
+                setting=settings,
+                errcode="902",
+                errmsg="IAS - Account Id is not registered",
+            )
+    except ObjectDoesNotExist:
+        lang = payload.get("ecs:Language")
+        reg = payload.get("ecs:Region")
+        country = payload.get("ecs:Country")
+        if lang is None or reg is None or country is None:
+            return "Error"
+        logger.info("Creating new Client3DS for device %s", device_id)
+        ds = Client3DS.objects.create(
+            consoleid=str(device_id),
+            devicetoken=id_generator(),
+            is_terminated=False,
+            balance=0,
+            language=str(lang),
+            region=str(reg),
+            country=str(country),
+            uniquekey=id_generator(),
+        )
+
+    if "ecs:DeviceToken" not in payload:
+        return xml_response(
+            "ecs/getAccountStatusError.xml",
+            id=ds.consoleid,
+            message=message_id,
+            accountid=ds.id,
+            country=ds.country,
+            region=ds.region,
+            setting=settings,
+            errcode="903",
+            errmsg="IAS - Invalid device token",
+        )
+
+    ctid = customTitleID.objects.filter(related_to=ds)
+    owned = ownedTitle.objects.filter(owner=ds)
+    return xml_response(
+        "ecs/getAccountStatus.xml",
+        id=ds.consoleid,
+        message=message_id,
+        accountid=ds.id,
+        balance=ds.balance,
+        country=ds.country,
+        region=ds.region,
+        owned=owned,
+        setting=settings,
+        customtid=ctid,
+        int=int,
+    )
+
+
+def _handle_list_eticket_ids(payload: dict[str, Any]) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    if device_id is None or message_id is None:
         return "Error"
-    if 'ecs:GetAccountStatus' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        print("nim is fetching account info")
-        try:
-            ds = Client3DS.objects.get(consoleid=str(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:DeviceId']))
-            if 'ecs:AccountId' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']:
-                if str(ds.id) != parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:AccountId']:
-                    r = make_response(render_template("ecs/getAccountStatusError.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:MessageId'], time=int(round(time.time()*1000)), accountid=ds.id, country=ds.country, region=ds.region, setting=settings, errcode="902", errmsg="IAS - Account Id is not registered"))
-                    r.headers.set("Content-Type", "text/xml; charset=utf-8")
-                    return r
-        except ObjectDoesNotExist:
-            #Create new Client3DS object, and save it!
-            print("New 3DSClient: "+str(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:DeviceId']))
-            ds = Client3DS.objects.create(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:DeviceId'], devicetoken=id_generator(), is_terminated=False, balance=0, language=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:Language'], region=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:Region'], country=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:Country'], uniquekey=id_generator())
-        if 'ecs:DeviceToken' not in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']:
-            r = make_response(render_template("ecs/getAccountStatusError.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:MessageId'], time=int(round(time.time()*1000)), accountid=ds.id, country=ds.country, region=ds.region, setting=settings, errcode="903", errmsg="IAS - Invalid device token"))
-            r.headers.set("Content-Type", "text/xml; charset=utf-8")
-            return r
-        try:
-            ctid = customTitleID.objects.filter(related_to=ds)
-        except ObjectDoesNotExist:
-            ctid = []
-        try:
-            owned = ownedTitle.objects.filter(owner=ds)
-        except ObjectDoesNotExist:
-            return "error"
-        r = make_response(render_template("ecs/getAccountStatus.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetAccountStatus']['ecs:MessageId'], time=int(round(time.time()*1000)), accountid=ds.id, balance=ds.balance, country=ds.country, region=ds.region, owned=owned, setting=settings, customtid=ctid, int=int))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:AccountListETicketIds' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountListETicketIds']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+    except ObjectDoesNotExist:
+        return "Error"
+    ctid = customTitleID.objects.filter(related_to=ds)
+    owned = ownedTitle.objects.filter(owner=ds)
+    return xml_response(
+        "ecs/accountListETicketIds.xml",
+        id=ds.consoleid,
+        message=message_id,
+        customtid=ctid,
+        owned=owned,
+        int=int,
+    )
+
+
+def _handle_simple_sync(payload: dict[str, Any], response_name: str) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    if device_id is None or message_id is None:
+        return "Error"
+    logger.debug("Synchronizing (%s) for device %s", response_name, device_id)
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+    except ObjectDoesNotExist:
+        return "Error"
+    return xml_response(
+        "ecs/deleteSavedCard.xml",
+        id=ds.consoleid,
+        message=message_id,
+        ecsname=response_name,
+    )
+
+
+def _handle_get_etickets(payload: dict[str, Any]) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    raw_ticket_id = payload.get("ecs:TicketId")
+    if device_id is None or message_id is None or raw_ticket_id is None:
+        return "Error"
+
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+    except ObjectDoesNotExist:
+        return "Error"
+
+    try:
+        ticket_id_hex = f"{int(raw_ticket_id):016x}"
+    except (ValueError, TypeError):
+        return "Error"
+
+    owned_title = (
+        ownedTitle.objects.select_related("title").filter(ticketid=ticket_id_hex, owner=ds).first()
+    )
+    owned_ticket = (
+        None
+        if owned_title is not None
+        else ownedTicket.objects.select_related("item__title")
+        .filter(ticketid=ticket_id_hex, owner=ds)
+        .first()
+    )
+    if owned_title is None and owned_ticket is None:
+        return "Error"
+
+    if ds.devicecert_consoleid is None:
+        cid = _extract_device_cert_console_id(payload.get("ecs:DeviceCert"))
+        if cid is None:
             return "Error"
-        try:
-            ctid = customTitleID.objects.filter(related_to=ds)
-        except ObjectDoesNotExist:
-            ctid = []
-        try:
-            owned = ownedTitle.objects.filter(owner=ds)
-        except ObjectDoesNotExist:
-            return "error"
-        r = make_response(render_template("ecs/accountListETicketIds.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountListETicketIds']['ecs:MessageId'],time=int(round(time.time()*1000)), customtid=ctid, owned=owned, int=int))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:DeleteSavedCard' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        print("Synchronizing")
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:DeleteSavedCard']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("ecs/deleteSavedCard.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:DeleteSavedCard']['ecs:MessageId'],time=int(round(time.time()*1000)), ecsname="DeleteSavedCardResponse"))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:GetStandbyMode' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        print("Synchronizing")
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetStandbyMode']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("ecs/deleteSavedCard.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetStandbyMode']['ecs:MessageId'],time=int(round(time.time()*1000)), ecsname="GetStandbyModeResponse"))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:AccountGetETickets' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        print("Sending ticket...")
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        try:
-            owned = ownedTitle.objects.get(ticketid='{:016x}'.format(int(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:TicketId'])), owner=ds)
-            istitle = True
-        except ObjectDoesNotExist:
-            istitle = False
-        try:
-            owned = ownedTicket.objects.get(ticketid='{:016x}'.format(int(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:TicketId'])), owner=ds)
-            istik = True
-        except ObjectDoesNotExist:
-            istik = False
-        if istitle == False and istik==False:
-            return "Error"
-        if ds.devicecert_consoleid == None:
-            print("No DeviceCert Console ID detected. Storing it!!!")
-            cid = base64.b64decode(parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:DeviceCert'])[0xC6:0xCE].decode('utf-8')
-            ds.devicecert_consoleid = cid
-            ds.save()
-        print("Generating ticket...")
-        if istitle:
-            with open("basetik.bin", "rb") as f:
-                ticket_bytes = f.read()
-        else:
-            with open("basetik_licence.bin", "rb") as f:
-                ticket_bytes = f.read()
-        if istitle:
-            titleid = owned.title.tid
-        if istik:
-            titleid = owned.item.title.tid
-        with BytesIO(ticket_bytes) as tk:
-            #Write Title ID
-            tk.seek(0x1DC)
-            tk.write(int.to_bytes(int(titleid, base=16), 8, "big"))
-            #Write Ticket ID
-            tk.seek(0x1D0)
-            tk.write(int.to_bytes(int(owned.ticketid, base=16), 8, "big"))
-            #Write Console ID
-            tk.seek(0x1D8)
-            tk.write(int.to_bytes(int(ds.devicecert_consoleid, base=16), 4, "big"))
-            #Write Account ID
-            aid = "{:08d}".format(ds.id)
-            tk.seek(0x21C)
-            tk.write(int.to_bytes(int(aid, base=16), 4, "big"))
-            modified_tik = tk.getvalue()
-        #TODO when dlc update: check if ticket is one time licence, and if yes, delete it. else, do nothing.
-        if istik:
-            owned.delete()
-        r = make_response(render_template("ecs/getAccountETickets.xml", id=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:DeviceId'], message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountGetETickets']['ecs:MessageId'],time=int(round(time.time()*1000)), tik=base64.b64encode(modified_tik).decode('utf-8')))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:AccountCheckBalance' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountCheckBalance']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("ecs/accountCheckBalance.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:AccountCheckBalance']['ecs:MessageId'], time=int(round(time.time()*1000)), balance=ds.balance, country=ds.country, ecsname="AccountCheckBalanceResponse"))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:CurrencyAccountsCheckBalance' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:CurrencyAccountsCheckBalance']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("ecs/accountCheckBalance.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:CurrencyAccountsCheckBalance']['ecs:MessageId'], time=int(round(time.time()*1000)), balance=ds.balance, country=ds.country, ecsname="CurrencyAccountsCheckBalanceResponse"))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
-    if 'ecs:GetTaxes' in parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']:
-        try:
-            ds = Client3DS.objects.get(consoleid=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetTaxes']['ecs:DeviceId'])
-        except ObjectDoesNotExist:
-            return "Error"
-        try:
-            aitem = item.objects.get(id=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetTaxes']['ecs:Items'])
-        except ObjectDoesNotExist:
-            return "Error"
-        r = make_response(render_template("ecs/getTaxes.xml", id=ds.consoleid, message=parsed['SOAP-ENV:Envelope']['SOAP-ENV:Body']['ecs:GetTaxes']['ecs:MessageId'],time=int(round(time.time()*1000)), country=ds.country, itemid=aitem.id, itemprice=aitem.price))
-        r.headers.set("Content-Type", "text/xml; charset=utf-8")
-        return r
+        logger.info("Stored DeviceCert console ID for device %s", ds.consoleid)
+        ds.devicecert_consoleid = cid
+        ds.save(update_fields=["devicecert_consoleid"])
+
+    if owned_title is not None:
+        ticket_bytes = BASETIK_PATH.read_bytes()
+        title_id = owned_title.title.tid
+        ticket_id = owned_title.ticketid
+    else:
+        assert owned_ticket is not None
+        ticket_bytes = BASETIK_LICENCE_PATH.read_bytes()
+        title_id = owned_ticket.item.title.tid
+        ticket_id = owned_ticket.ticketid
+
+    try:
+        modified_tik = _build_ticket(
+            template_bytes=ticket_bytes,
+            title_id=title_id,
+            ticket_id=ticket_id,
+            console_id=ds.devicecert_consoleid,
+            account_id=ds.id,
+        )
+    except ValueError:
+        logger.exception("Invalid hex field when generating ticket for device %s", ds.consoleid)
+        return "Error"
+
+    # One-time item/DLC licence tickets are consumed upon delivery.
+    if owned_ticket is not None:
+        owned_ticket.delete()
+
+    return xml_response(
+        "ecs/getAccountETickets.xml",
+        id=device_id,
+        message=message_id,
+        tik=base64.b64encode(modified_tik).decode("utf-8"),
+    )
+
+
+def _handle_check_balance(payload: dict[str, Any], response_name: str) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    if device_id is None or message_id is None:
+        return "Error"
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+    except ObjectDoesNotExist:
+        return "Error"
+    return xml_response(
+        "ecs/accountCheckBalance.xml",
+        id=ds.consoleid,
+        message=message_id,
+        balance=ds.balance,
+        country=ds.country,
+        ecsname=response_name,
+    )
+
+
+def _handle_get_taxes(payload: dict[str, Any]) -> Response | str:
+    device_id = payload.get("ecs:DeviceId")
+    message_id = payload.get("ecs:MessageId")
+    raw_item_id = payload.get("ecs:Items")
+    if device_id is None or message_id is None or raw_item_id is None:
+        return "Error"
+    try:
+        ds = Client3DS.objects.get(consoleid=str(device_id))
+        aitem = item.objects.get(id=int(raw_item_id))
+    except (ObjectDoesNotExist, ValueError, TypeError):
+        return "Error"
+    return xml_response(
+        "ecs/getTaxes.xml",
+        id=ds.consoleid,
+        message=message_id,
+        country=ds.country,
+        itemid=aitem.id,
+        itemprice=aitem.price,
+    )
+
+
+@ecs.route("/ecs/services/ECommerceSOAP", methods=["POST"])
+def soap() -> Response | str:
+    """Dispatch ECS SOAP XML operations for Nintendo 3DS clients."""
+    raw_data = request.get_data()
+    if raw_data == b"OwO":
+        return "UwU"
+
+    body = parse_soap_body(raw_data)
+    if body is None:
+        return "Error"
+
+    if request.headers.get("User-Agent") not in ALLOWED_USER_AGENTS:
+        return "Error"
+
+    if isinstance(body.get("ecs:GetAccountStatus"), dict):
+        return _handle_get_account_status(body["ecs:GetAccountStatus"])
+    if isinstance(body.get("ecs:AccountListETicketIds"), dict):
+        return _handle_list_eticket_ids(body["ecs:AccountListETicketIds"])
+    if isinstance(body.get("ecs:DeleteSavedCard"), dict):
+        return _handle_simple_sync(body["ecs:DeleteSavedCard"], "DeleteSavedCardResponse")
+    if isinstance(body.get("ecs:GetStandbyMode"), dict):
+        return _handle_simple_sync(body["ecs:GetStandbyMode"], "GetStandbyModeResponse")
+    if isinstance(body.get("ecs:AccountGetETickets"), dict):
+        return _handle_get_etickets(body["ecs:AccountGetETickets"])
+    if isinstance(body.get("ecs:AccountCheckBalance"), dict):
+        return _handle_check_balance(
+            body["ecs:AccountCheckBalance"],
+            "AccountCheckBalanceResponse",
+        )
+    if isinstance(body.get("ecs:CurrencyAccountsCheckBalance"), dict):
+        return _handle_check_balance(
+            body["ecs:CurrencyAccountsCheckBalance"],
+            "CurrencyAccountsCheckBalanceResponse",
+        )
+    if isinstance(body.get("ecs:GetTaxes"), dict):
+        return _handle_get_taxes(body["ecs:GetTaxes"])
+
+    return "Error"
